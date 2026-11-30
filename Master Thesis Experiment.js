@@ -98,6 +98,10 @@ var TX = {
         ranking_bar_left: '◄ Most likely',
         ranking_bar_right: 'Least likely ►',
         ranking_description: 'Rank the faces according to how likely they match the scene.',
+        
+        // loading
+        loading_scene: 'Loading the next scene, please wait',
+        loading_faces: 'Loading the faces, please wait',
 
         // generic
         continue_hint: 'Press ENTER to continue',
@@ -112,7 +116,9 @@ var TX = {
         ranking_bar_left: '◄ Am ähnlichsten',
         ranking_bar_right: 'Am unähnlichsten ►',
         ranking_description: 'Bringen Sie die Gesichter in eine Rangfolge, wie ähnlich sie zum vorher gezeigten Gesicht sind.',
-
+        loading_scene: 'Die nächste Szene wird geladen, bitte warten Sie einen Moment',
+        loading_faces: 'Die Gesichter werden geladen, bitte warten Sie einen Moment',
+        
         continue_hint: 'Drücken Sie ENTER, um fortzufahren',
         text_continue_triple: 'Drücken Sie ENTER, um fortzufahren',
         finish_ranking_text: 'Drücken Sie ENTER, um fortzufahren',
@@ -168,6 +174,20 @@ function showSceneCounter() {
 function hideSceneCounter() {
     var el = document.getElementById('scene-counter');
     if (el) { el.parentNode.removeChild(el); }
+}
+
+// ---------- Loading message ----------
+// Shown only if loading takes longer than 0.3 s; animated dots show that something is happening
+
+function updateLoadingText(stim, key, t, done) {
+    if (done || t < 0.3) {
+        stim.setOpacity(0);
+    } else {
+        var dots = '...'.slice(0, 1 + Math.floor(t * 2) % 3);
+        var txt = tr(key) + dots;
+        if (stim.text !== txt) { stim.setText(txt); }
+        stim.setOpacity(1);
+    }
 }
 // Run 'Before Experiment' code from snap_pictures
 
@@ -243,7 +263,7 @@ function makeTidyTables(rows) {
  
     var info = {}, scenes = [], iat = [];
     var lastStop = 0;                          // latest ".stopped" time = how long the experiment ran so far
-    var lastRanking = null, iatBlock = 0, lastDesc = {};
+    var lastRanking = null, iatBlock = 0, lastDesc = {}, lastPres = {};
  
     for (var i = 0; i < rows.length; i++) {
         var r = rows[i];
@@ -264,6 +284,13 @@ function makeTidyTables(rows) {
                     time: num(r['Scene_Description.duration'])
                 };
             }
+            if (has(r, 'scene_position_slot')) {
+                lastPres = {
+                    layout: r['scene_layout'],
+                    scene_pos: r['scene_position_slot'], face_pos: r['face_position_slot'], item_pos: r['item_position_slot'],
+                    time: num(r['presentation_time']), timed_out: r['presentation_timed_out']
+                };
+            }
             lastRanking = {
                 scene_nr:            plusOne(r['Scene_Loop.thisN']),
                 scene:               r['scene'],
@@ -272,6 +299,12 @@ function makeTidyTables(rows) {
                 face_gender:         r['gender'],   // gender of the scene face (participant gender stays in 'gender')
                 version:             r['version'],
                 cond_id:             r['cond_id'],
+                presentation_layout:     lastPres.layout || '',
+                presentation_scene_pos:  lastPres.scene_pos || '',
+                presentation_face_pos:   lastPres.face_pos || '',
+                presentation_item_pos:   lastPres.item_pos || '',
+                presentation_time:       lastPres.time || '',
+                presentation_timed_out:  lastPres.timed_out === undefined ? '' : lastPres.timed_out,
                 face_description:          lastDesc.face || '',
                 face_description_chars:    lastDesc.face_chars || '',
                 face_description_words:    lastDesc.face_words || '',
@@ -332,7 +365,10 @@ function makeTidyTables(rows) {
         }
  
         // ---------- interim-save rows: nothing new in them ----------
-        if (has(r, 'Scene_Loop.thisN')) { continue; }
+        if (has(r, 'Scene_Loop.thisN')) {
+            if (has(r, 'image_load_errors')) { info.image_load_errors = r['image_load_errors']; }
+            continue;
+        }
  
         // ---------- everything else = participant-level info ----------
         for (var k in r) {
@@ -1150,42 +1186,90 @@ async function experimentInit() {
   window.supabaseImages = {};
   window.supabaseImagePromises = {};
   
-  window.loadSupabaseImage = function(path) {
+  window.loadSupabaseImage = function(path, maxAttempts) {
+      maxAttempts = maxAttempts || 4;
   
       // Return existing image if already loaded
       if (window.supabaseImages[path]) {
           return Promise.resolve(window.supabaseImages[path]);
       }
-  
       // Return existing loading promise if already loading
       if (window.supabaseImagePromises[path]) {
           return window.supabaseImagePromises[path];
       }
   
-      var url = window.getSupabaseUrl(path);
+      var baseUrl = window.getSupabaseUrl(path);
   
-      var promise = new Promise(function(resolve, reject) {
+      function attemptLoad(attempt) {
+          return new Promise(function(resolve, reject) {
+              var img = new Image();
+              img.crossOrigin = "anonymous";   // required for WebGL textures
   
-          var img = new Image();
+              var timer = setTimeout(function() {
+                  img.onload = img.onerror = null;
+                  img.src = "";
+                  reject(new Error("Timeout loading " + baseUrl));
+              }, 30000);
   
-          // Required for cross-origin WebGL texture use
-          img.crossOrigin = "anonymous";
+              img.onload = function() {
+                  clearTimeout(timer);
+                  if (!img.naturalWidth || !img.naturalHeight) {
+                      reject(new Error("Image has no dimensions: " + baseUrl));
+                      return;
+                  }
+                  resolve(img);
+              };
+              img.onerror = function() {
+                  clearTimeout(timer);
+                  reject(new Error("Failed to load Supabase image: " + baseUrl));
+              };
   
-          img.onload = function() {
-              window.supabaseImages[path] = img;
-              resolve(img);
-          };
+              // on retries, bypass a possibly broken cached response
+              img.src = (attempt === 1) ? baseUrl : baseUrl + "?retry=" + attempt + "_" + Date.now();
+          }).catch(function(err) {
+              console.warn("Image attempt " + attempt + "/" + maxAttempts + " failed (" + path + "): " + err.message);
+              if (attempt >= maxAttempts) { throw err; }
+              return new Promise(function(r) { setTimeout(r, 1500 * attempt); })
+                  .then(function() { return attemptLoad(attempt + 1); });
+          });
+      }
   
-          img.onerror = function() {
-              reject(new Error("Failed to load Supabase image: " + url));
-          };
-  
-          img.src = url;
+      var promise = attemptLoad(1).then(function(img) {
+          window.supabaseImages[path] = img;
+          return img;
+      }, function(err) {
+          delete window.supabaseImagePromises[path];   // allow a fresh retry later
+          throw err;
       });
   
       window.supabaseImagePromises[path] = promise;
-  
       return promise;
+  };
+  
+  // Shown when images still fail after all automatic retries
+  window.showImageLoadError = function(retryFn) {
+      if (document.getElementById('img-error-overlay')) { return; }
+      window.imageLoadErrorCount = (window.imageLoadErrorCount || 0) + 1;
+  
+      var de = (typeof lang !== 'undefined' && lang === 'de');
+      var ov = document.createElement('div');
+      ov.id = 'img-error-overlay';
+      ov.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.92);display:flex;align-items:center;justify-content:center;z-index:9999;padding:10px;box-sizing:border-box;';
+      ov.innerHTML =
+          '<div style="background:#222;padding:36px;border-radius:8px;color:white;font-family:Arial;width:min(94vw,520px);text-align:center;">' +
+            '<h2 style="margin-top:0;">' + (de ? 'Verbindungsproblem' : 'Connection problem') + '</h2>' +
+            '<p style="line-height:1.5;">' + (de
+                ? 'Einige Bilder konnten nicht geladen werden. Bitte prüfen Sie Ihre Internetverbindung und klicken Sie dann auf „Erneut versuchen“.'
+                : 'Some images could not be loaded. Please check your internet connection and then click "Try again".') + '</p>' +
+            '<button id="img-error-retry" style="width:100%;padding:12px;margin-top:16px;background:darkgrey;color:white;border:none;border-radius:4px;font-size:16px;cursor:pointer;">' +
+              (de ? 'Erneut versuchen' : 'Try again') + '</button>' +
+          '</div>';
+      document.body.appendChild(ov);
+  
+      document.getElementById('img-error-retry').addEventListener('click', function() {
+          ov.parentNode.removeChild(ov);
+          retryFn();
+      });
   };
   // Initialize components for Routine "load_scene_pictures"
   load_scene_picturesClock = new util.Clock();
@@ -4149,28 +4233,24 @@ function load_scene_picturesRoutineBegin(snapshot) {
         item_image
     ];
     
-    Promise.all(
-        scenePaths.map(function(path) {
-            return window.loadSupabaseImage(path);
+    function loadSceneImages() {
+        Promise.all(
+            scenePaths.map(function(path) {
+                return window.loadSupabaseImage(path);
+            })
+        )
+        .then(function() {
+            console.log("Scene images loaded directly from Supabase");
+            sceneImagesReady = true;
+            window.startFacePrefetch();   // start loading the faces
         })
-    )
-    .then(function(images) {
-    
-        console.log("Scene images loaded directly from Supabase");
-    
-        sceneImagesReady = true;
-    
-        // Start loading the faces
-        window.startFacePrefetch();
-    
-    })
-    .catch(function(error) {
-    
-        console.error("Scene image loading failed:", error);
-    
-        sceneImagesReady = true;
-    
-    });
+        .catch(function(error) {
+            console.error("Scene image loading failed:", error);
+            // do NOT continue without images: let the participant retry
+            window.showImageLoadError(loadSceneImages);
+        });
+    }
+    loadSceneImages();
     psychoJS.experiment.addData('load_scene_pictures.started', globalClock.getTime());
     load_scene_picturesMaxDuration = null
     // keep track of which components have finished
@@ -4195,6 +4275,8 @@ function load_scene_picturesRoutineEachFrame() {
     if (sceneImagesReady) {
        continueRoutine = false;
     }
+    
+    updateLoadingText(text_placeholder6, 'loading_scene', t, sceneImagesReady);
     
     // *text_placeholder6* updates
     if (t >= 0.0 && text_placeholder6.status === PsychoJS.Status.NOT_STARTED) {
@@ -4607,6 +4689,9 @@ function Scene_Presentation_TripleRoutineEnd(snapshot) {
     psychoJS.experiment.addData('scene_position_slot', scene_position_slot);
     psychoJS.experiment.addData('face_position_slot', face_position_slot);
     psychoJS.experiment.addData('item_position_slot', item_position_slot);
+    psychoJS.experiment.addData('scene_layout', scene_layout);
+    psychoJS.experiment.addData('presentation_time', Scene_Presentation_TripleClock.getTime());
+    psychoJS.experiment.addData('presentation_timed_out', time_left <= 0);
     // update the trial handler
     if (currentLoop instanceof MultiStairHandler) {
       currentLoop.addResponse(key_resp_5.corr, level);
@@ -4906,17 +4991,21 @@ function load_scene_facesRoutineBegin(snapshot) {
     // update component parameters for each repeat
     facesReady = false;
     
-    if (!window.facesPromise) {
-        window.startFacePrefetch();
+    function waitForFaces() {
+        if (!window.facesPromise) {
+            window.startFacePrefetch();
+        }
+        window.facesPromise
+            .then(function() {
+                facesReady = true;
+            })
+            .catch(function(error) {
+                console.error("Faces not ready:", error);
+                window.facesPromise = null;   // force a new attempt on retry
+                window.showImageLoadError(waitForFaces);
+            });
     }
-    
-    window.facesPromise
-        .then(function() {
-            facesReady = true;
-        })
-        .catch(function(error) {
-            console.error("Faces not ready:", error);
-        });
+    waitForFaces();
     psychoJS.experiment.addData('load_scene_faces.started', globalClock.getTime());
     load_scene_facesMaxDuration = null
     // keep track of which components have finished
@@ -4956,6 +5045,8 @@ function load_scene_facesRoutineEachFrame() {
     if (facesReady) {
         continueRoutine = false;
     }
+    
+    updateLoadingText(wait_text_2, 'loading_faces', t, facesReady);
     // check if the Routine should terminate
     if (!continueRoutine) {  // a component has requested a forced-end of Routine
       routineForceEnded = true;
@@ -5794,6 +5885,8 @@ function Save_Interim_ResultsRoutineEnd(snapshot) {
     psychoJS.experiment.addData('Save_Interim_Results.stopped', globalClock.getTime());
     // Run 'End Routine' code from save_interim_results
     if (!quickMode) {
+        psychoJS.experiment.addData('image_load_errors', window.imageLoadErrorCount || 0);
+        
         // Collect data from ALL loops, not just _trialsData
         var allRows = [];
     
