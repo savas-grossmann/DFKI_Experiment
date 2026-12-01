@@ -102,7 +102,9 @@ var TX = {
         // loading
         loading_scene: 'Loading the next scene, please wait',
         loading_faces: 'Loading the faces, please wait',
-
+        saveFail: 'Your data could not be saved. Please check your internet connection and click "Try saving again". If it still does not work, you can complete the study anyway.',
+        saveRetry: 'Try saving again',
+        
         // generic
         continue_hint: 'Press ENTER to continue',
         text_continue_triple: 'Press ENTER to continue',
@@ -118,6 +120,8 @@ var TX = {
         ranking_description: 'Bringen Sie die Gesichter in eine Rangfolge, wie ähnlich sie zum vorher gezeigten Gesicht sind.',
         loading_scene: 'Die nächste Szene wird geladen, bitte warten Sie einen Moment',
         loading_faces: 'Die Gesichter werden geladen, bitte warten Sie einen Moment',
+        saveFail: 'Ihre Daten konnten nicht gespeichert werden. Bitte prüfen Sie Ihre Internetverbindung und klicken Sie auf „Erneut speichern“. Falls es weiterhin nicht klappt, können Sie die Studie trotzdem abschließen.',
+        saveRetry: 'Erneut speichern',
         
         continue_hint: 'Drücken Sie ENTER, um fortzufahren',
         text_continue_triple: 'Drücken Sie ENTER, um fortzufahren',
@@ -519,6 +523,46 @@ async function saveToSupabase(participantID, rows) {
     console.error("Supabase save failed after 3 attempts.");
     return false;
 }
+
+// ---------- Raw backup save (after IAT / questionnaire) ----------
+window.saveRawBackup = function(tag) {
+    try {
+        var rows = psychoJS.experiment._trialsData.slice();
+        var cur = psychoJS.experiment._currentTrialData;
+        if (cur && Object.keys(cur).length > 0) { rows.push(cur); }
+        var pid = participant_code || "UNKNOWN";
+        saveToDataPipe("participant_" + pid + "_" + sessionTag + "_" + tag + ".csv", convertToCSV(rows));
+        saveToSupabase(pid, rows);
+    } catch (e) {
+        console.error("Backup save failed (" + tag + "):", e);
+    }
+};
+
+// ---------- Crash report: on an uncaught error, save all data + the error message ----------
+window.crashReports = 0;
+window.reportCrash = function(kind, err) {
+    if (window.crashReports < 3) {
+        window.crashReports++;
+        try {
+            var pid = (typeof participant_code !== 'undefined' && participant_code) ? participant_code : 'UNKNOWN';
+            var rows = psychoJS.experiment._trialsData.slice();
+            var cur = psychoJS.experiment._currentTrialData;
+            if (cur && Object.keys(cur).length > 0) { rows.push(cur); }
+            rows.push({
+                crash_kind: kind,
+                crash_message: (err && err.message) ? err.message : String(err),
+                crash_stack: (err && err.stack) ? String(err.stack).slice(0, 2000) : '',
+                crash_time: globalClock.getTime(),
+                user_agent: navigator.userAgent
+            });
+            saveToDataPipe('participant_' + pid + '_' + sessionTag + '_crash_' + window.crashReports + '.csv', convertToCSV(rows));
+        } catch (e) {
+            console.error('Crash report failed:', e);
+        }
+    }
+};
+window.addEventListener('error', function (ev) { window.reportCrash('error', ev.error || ev.message); });
+window.addEventListener('unhandledrejection', function (ev) { window.reportCrash('promise', ev.reason); });
 
 window.startFacePrefetch = function() {
 
@@ -6924,6 +6968,8 @@ function explicit_measurementsRoutineBegin(snapshot) {
     routineTimer.reset();
     explicit_measurementsMaxDurationReached = false;
     // update component parameters for each repeat
+    if (!quickMode) { window.saveRawBackup('after_iat'); }
+    
     // ---------- Texts (adjust here) ----------
     var Q_EN = {
         title: 'Questionnaire',
@@ -7245,6 +7291,8 @@ function End_DemographicsRoutineBegin(snapshot) {
     routineTimer.reset();
     End_DemographicsMaxDurationReached = false;
     // update component parameters for each repeat
+    if (!quickMode) { window.saveRawBackup('after_questionnaire'); }
+    
     // ---------- Texts (adjust here) ----------
     var TEXT_DE = {
         title: 'Demografische Angaben',
@@ -7505,7 +7553,6 @@ var debrief_done;
 var debrief_rt;
 var sona_opened;
 var sona_copied;
-var saveOk;
 var ExitMaxDuration;
 var ExitComponents;
 function ExitRoutineBegin(snapshot) {
@@ -7611,7 +7658,7 @@ function ExitRoutineBegin(snapshot) {
     // ---------- Status texts ----------
     var SAVE_MSG_WAIT = TEXT.saveWait;
     var SAVE_MSG_OK   = TEXT.saveOk;
-    var SAVE_MSG_FAIL = TEXT.saveFail;
+    var SAVE_MSG_FAIL = tr('saveFail');
     
     // ---------- Settings ----------
     var SHOW_SONA_LINK = use_sona;
@@ -7684,6 +7731,7 @@ function ExitRoutineBegin(snapshot) {
     }
     html += '</ul>' +
         '<p id="debrief-status" style="margin-top:22px;font-size:14px;color:#aaa;text-align:center;">' + SAVE_MSG_WAIT + '</p>' +
+        '<button id="debrief-retry" style="display:none;width:100%;padding:12px;margin-top:10px;background:#444;color:white;border:none;border-radius:4px;font-size:16px;cursor:pointer;">' + tr('saveRetry') + '</button>' +
         '<button id="debrief-submit" disabled style="width:100%;padding:12px;margin-top:14px;background:darkgrey;color:white;border:none;border-radius:4px;font-size:16px;cursor:pointer;">' +
             (SHOW_SONA_LINK ? TEXT.buttonNext : TEXT.button) + '</button>' +
         '</div>' +
@@ -7739,69 +7787,68 @@ function ExitRoutineBegin(snapshot) {
         rows.push(cur);
     }
     
-    var csvData = convertToCSV(makeTidyData(rows));
-    var filename =
-        "participant_" + participantID + "_final.csv";
-    
-    // Up to 3 attempts per destination
-    for (var attempt = 1; attempt <= 3; attempt++) {
-    
-        // DataPipe: only retry if it has not succeeded
-        if (!pipeSaved) {
-            try {
-                pipeSaved = await withTimeout(
-                    saveToDataPipe(filename, csvData),
-                    20000
-                ) === true;
-    
-                console.log("DataPipe final save:", pipeSaved ? "SUCCESS" : "FAILED");
-    
-            } catch (err) {
-                console.warn("DataPipe save attempt " + attempt + " failed:", err);
-            }
-        }
-    
-        // Supabase: only retry if it has not succeeded
-        if (!supabaseSaved) {
-            try {
-                supabaseSaved = await withTimeout(
-                    saveToSupabase(participantID, rows),
-                    20000
-                ) === true;
-    
-                console.log("Supabase final save:", supabaseSaved ? "SUCCESS" : "FAILED");
-    
-            } catch (err) {
-                console.warn("Supabase save attempt " + attempt + " failed:", err);
-            }
-        }
-    
-        // Both succeeded: no more attempts needed
-        if (pipeSaved && supabaseSaved) {
-            break;
-        }
-    
-        if (attempt < 3) {
-            await wait(1500 * attempt);
-        }
+    var csvData, filename;
+    try {
+        csvData = convertToCSV(makeTidyData(rows));
+        filename = "participant_" + participantID + "_final.csv";
+    } catch (tidyErr) {
+        // tidy conversion failed: save the raw data instead of nothing
+        console.error("Tidy conversion failed, saving raw data instead:", tidyErr);
+        csvData = convertToCSV(rows);
+        filename = "participant_" + participantID + "_final_raw.csv";
     }
     
-    // Overall result
-    saveOk = pipeSaved && supabaseSaved;
-    
-    console.log("Final save results:", {
-        dataPipe: pipeSaved,
-        supabase: supabaseSaved,
-        overall: saveOk
-    });
-    
-    
-    // ---------- Update status, enable button ----------
+    // ---------- Save with retry button ----------
     var statusEl = document.getElementById('debrief-status');
     var btnEl = document.getElementById('debrief-submit');
-    statusEl.textContent = saveOk ? SAVE_MSG_OK : SAVE_MSG_FAIL;
-    statusEl.style.color = saveOk ? '#8fd18f' : '#ff8080';
-    btnEl.disabled = false;
+    var retryEl = document.getElementById('debrief-retry');
+    
+    async function runFinalSave() {
+        retryEl.style.display = 'none';
+        statusEl.textContent = SAVE_MSG_WAIT;
+        statusEl.style.color = '#aaa';
+    
+        // Up to 3 attempts per destination (only the ones that have not succeeded yet)
+        for (var attempt = 1; attempt <= 3; attempt++) {
+    
+            if (!pipeSaved) {
+                try {
+                    pipeSaved = await withTimeout(saveToDataPipe(filename, csvData), 20000) === true;
+                    console.log("DataPipe final save:", pipeSaved ? "SUCCESS" : "FAILED");
+                } catch (err) {
+                    console.warn("DataPipe save attempt " + attempt + " failed:", err);
+                }
+            }
+    
+            if (!supabaseSaved) {
+                try {
+                    supabaseSaved = await withTimeout(saveToSupabase(participantID, rows), 20000) === true;
+                    console.log("Supabase final save:", supabaseSaved ? "SUCCESS" : "FAILED");
+                } catch (err) {
+                    console.warn("Supabase save attempt " + attempt + " failed:", err);
+                }
+            }
+    
+            if (pipeSaved && supabaseSaved) { break; }
+            if (attempt < 3) { await wait(1500 * attempt); }
+        }
+    
+        var saveOk = pipeSaved && supabaseSaved;
+        console.log("Final save results:", { dataPipe: pipeSaved, supabase: supabaseSaved, overall: saveOk });
+    
+        statusEl.textContent = saveOk ? SAVE_MSG_OK : SAVE_MSG_FAIL;
+        statusEl.style.color = saveOk ? '#8fd18f' : '#ff8080';
+        retryEl.style.display = saveOk ? 'none' : 'block';
+        retryEl.disabled = false;
+        btnEl.disabled = false;   // participants can always finish (Sona credit does not depend on the server)
+    }
+    
+    retryEl.addEventListener('click', function() {
+        retryEl.disabled = true;
+        runFinalSave();
+    });
+    
+    runFinalSave();
     
     var dbStart = performance.now();
     var cardEl = document.getElementById('debrief-card');
